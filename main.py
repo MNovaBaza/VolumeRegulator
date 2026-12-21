@@ -7,6 +7,10 @@ import winsound
 import threading
 from dataclasses import dataclass
 
+from collections import deque
+from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF, pyqtSignal
+from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
+
 import numpy as np
 import sounddevice as sd
 from PyQt6.QtCore import Qt, QTimer, QRectF
@@ -99,50 +103,32 @@ class MicMonitor:
 
 
 class ConfigDialog(QDialog):
-    """Ventana inicial para calibrar umbrales en vivo y elegir opciones."""
+    """Ventana inicial con gráfico dBFS en vivo y umbrales arrastrables."""
 
     def __init__(self, mic: MicMonitor, cfg: Config, parent=None):
         super().__init__(parent)
         self.mic = mic
         self.cfg = cfg
         self.setWindowTitle("Configurar Monitor de Volumen")
-        self.setFixedWidth(400)
+        self.setMinimumWidth(460)
 
         layout = QVBoxLayout(self)
 
-        # Medidor en vivo para calibrar fácilmente
-        self.db_label = QLabel("Nivel actual: -80.0 dBFS")
-        self.meter = QProgressBar()
-        self.meter.setRange(-60, 0)
-        self.meter.setTextVisible(False)
+        # Encabezado con lectura en vivo
+        self.db_label = QLabel("Nivel actual: -80.0 dBFS — Arrastra las pestañas para ajustar")
         layout.addWidget(self.db_label)
-        layout.addWidget(self.meter)
 
-        form = QFormLayout()
-
-        # Umbral amarillo
-        self.yellow_slider = QSlider(Qt.Orientation.Horizontal)
-        self.yellow_slider.setRange(-60, -2)
-        self.yellow_slider.setValue(int(cfg.yellow_db))
-        self.yellow_val = QLabel(f"{int(cfg.yellow_db)} dBFS")
-        self.yellow_slider.valueChanged.connect(self._on_yellow_change)
-        form.addRow("Alerta amarilla:", self._wrap_slider(self.yellow_slider, self.yellow_val))
-
-        # Umbral rojo
-        self.red_slider = QSlider(Qt.Orientation.Horizontal)
-        self.red_slider.setRange(-55, 0)
-        self.red_slider.setValue(int(cfg.red_db))
-        self.red_val = QLabel(f"{int(cfg.red_db)} dBFS")
-        self.red_slider.valueChanged.connect(self._on_red_change)
-        form.addRow("Alerta roja (crítica):", self._wrap_slider(self.red_slider, self.red_val))
+        # Gráfico interactivo
+        self.graph = VolumeGraphWidget(cfg.yellow_db, cfg.red_db)
+        layout.addWidget(self.graph)
 
         # Persistencia para bloqueo
+        form = QFormLayout()
         self.lock_spin = QSpinBox()
         self.lock_spin.setRange(2, 60)
         self.lock_spin.setValue(int(cfg.lock_seconds))
         self.lock_spin.setSuffix(" s")
         form.addRow("Tiempo en rojo para bloquear:", self.lock_spin)
-
         layout.addLayout(form)
 
         # Opciones
@@ -166,34 +152,18 @@ class ConfigDialog(QDialog):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._update_meter)
-        self._timer.start(50)
-
-    def _wrap_slider(self, slider: QSlider, label: QLabel) -> QWidget:
-        w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.addWidget(slider)
-        h.addWidget(label)
-        return w
-
-    def _on_yellow_change(self, val: int):
-        self.yellow_val.setText(f"{val} dBFS")
-        if val >= self.red_slider.value():
-            self.red_slider.setValue(min(0, val + 2))
-
-    def _on_red_change(self, val: int):
-        self.red_val.setText(f"{val} dBFS")
-        if val <= self.yellow_slider.value():
-            self.yellow_slider.setValue(max(-60, val - 2))
+        self._timer.start(50)  # 20 Hz
 
     def _update_meter(self):
         db = self.mic.current_db
-        self.db_label.setText(f"Nivel actual: {db:.1f} dBFS")
-        self.meter.setValue(int(max(-60, min(0, db))))
+        self.db_label.setText(
+            f"Actual: {db:.1f} dBFS  |  Amarillo: {int(self.graph.yellow_db)} dB  |  Rojo: {int(self.graph.red_db)} dB"
+        )
+        self.graph.push_sample(db)
 
     def _save_and_accept(self):
-        self.cfg.yellow_db = float(self.yellow_slider.value())
-        self.cfg.red_db = float(self.red_slider.value())
+        self.cfg.yellow_db = float(self.graph.yellow_db)
+        self.cfg.red_db = float(self.graph.red_db)
         self.cfg.lock_seconds = float(self.lock_spin.value())
         self.cfg.enable_sound = self.sound_chk.isChecked()
         self.cfg.enable_lock = self.lock_chk.isChecked()
@@ -203,8 +173,6 @@ class ConfigDialog(QDialog):
     def reject(self):
         self._timer.stop()
         super().reject()
-
-
 class OverlayWindow(QWidget):
     """Overlay transparente a pantalla completa que ignora foco y clics."""
 
@@ -451,7 +419,167 @@ class VolumeGuardController:
         self.tray.hide()
         self.mic.stop()
         self.app.quit()
+class VolumeGraphWidget(QWidget):
+    """Gráfico en vivo de dBFS vs. tiempo con umbrales arrastrables en el borde."""
 
+    thresholds_changed = pyqtSignal(float, float)  # (yellow_db, red_db)
+
+    def __init__(self, yellow_db: float, red_db: float, min_db: float = -60.0, max_db: float = 0.0, parent=None):
+        super().__init__(parent)
+        self.min_db = min_db
+        self.max_db = max_db
+        self.yellow_db = yellow_db
+        self.red_db = red_db
+
+        self.history = deque([-80.0] * 200, maxlen=200)  # ~10 s a 20 Hz
+        self._dragging = None  # "yellow" | "red" | None
+
+        # Márgenes internos del área de dibujo
+        self.pad_left = 42
+        self.pad_right = 64  # Espacio para las etiquetas arrastrables
+        self.pad_top = 14
+        self.pad_bottom = 14
+
+        self.setMinimumSize(420, 210)
+        self.setMouseTracking(True)
+
+    def push_sample(self, db: float):
+        self.history.append(db)
+        self.update()
+
+    def _plot_rect(self) -> QRectF:
+        return QRectF(
+            self.pad_left,
+            self.pad_top,
+            max(10, self.width() - self.pad_left - self.pad_right),
+            max(10, self.height() - self.pad_top - self.pad_bottom),
+        )
+
+    def _db_to_y(self, db: float) -> float:
+        r = self._plot_rect()
+        clamped = max(self.min_db, min(self.max_db, db))
+        ratio = (clamped - self.min_db) / (self.max_db - self.min_db)
+        return r.bottom() - ratio * r.height()
+
+    def _y_to_db(self, y: float) -> float:
+        r = self._plot_rect()
+        ratio = (r.bottom() - y) / r.height()
+        db = self.min_db + ratio * (self.max_db - self.min_db)
+        return max(self.min_db, min(self.max_db, db))
+
+    def _hit_test(self, pos: QPointF) -> str | None:
+        """Detecta si el cursor está cerca de la línea o pestaña amarilla/roja."""
+        y_red = self._db_to_y(self.red_db)
+        y_yel = self._db_to_y(self.yellow_db)
+        dist_red = abs(pos.y() - y_red)
+        dist_yel = abs(pos.y() - y_yel)
+
+        tol = 10.0
+        if dist_red <= tol and dist_red <= dist_yel:
+            return "red"
+        if dist_yel <= tol:
+            return "yellow"
+        return None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = self._hit_test(event.position())
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._dragging is None:
+            hit = self._hit_test(pos)
+            self.setCursor(
+                Qt.CursorShape.SizeVerCursor if hit else Qt.CursorShape.ArrowCursor
+            )
+            return
+
+        new_db = round(self._y_to_db(pos.y()))
+        if self._dragging == "red":
+            self.red_db = max(self.yellow_db + 2.0, min(self.max_db, float(new_db)))
+        elif self._dragging == "yellow":
+            self.yellow_db = max(self.min_db, min(self.red_db - 2.0, float(new_db)))
+
+        self.thresholds_changed.emit(self.yellow_db, self.red_db)
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = None
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        r = self._plot_rect()
+        y_red = self._db_to_y(self.red_db)
+        y_yel = self._db_to_y(self.yellow_db)
+
+        # Fondo del gráfico
+        p.fillRect(self.rect(), QColor(24, 24, 28))
+        p.fillRect(r, QColor(16, 16, 20))
+
+        # Zonas sutiles de color (rojo arriba, amarillo en medio)
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), y_red - r.top()), QColor(235, 45, 45, 28))
+        p.fillRect(QRectF(r.left(), y_red, r.width(), y_yel - y_red), QColor(255, 195, 0, 22))
+
+        # Grilla horizontal y eje Y (dBFS)
+        font_axis = QFont("Segoe UI", 8)
+        p.setFont(font_axis)
+        for db_tick in range(int(self.min_db), int(self.max_db) + 1, 10):
+            y = self._db_to_y(db_tick)
+            p.setPen(QPen(QColor(255, 255, 255, 25), 1))
+            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+
+            p.setPen(QColor(160, 160, 170))
+            p.drawText(
+                QRectF(2, y - 8, self.pad_left - 8, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{db_tick}",
+            )
+
+        # Curva de audio en tiempo real
+        n = len(self.history)
+        if n > 1:
+            pts = []
+            step_x = r.width() / (n - 1)
+            for i, val in enumerate(self.history):
+                pts.append(QPointF(r.left() + i * step_x, self._db_to_y(val)))
+
+            # Relleno suave bajo la curva
+            fill_poly = QPolygonF(pts + [QPointF(r.right(), r.bottom()), QPointF(r.left(), r.bottom())])
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(46, 204, 113, 45)))
+            p.drawPolygon(fill_poly)
+
+            # Línea principal
+            p.setPen(QPen(QColor(46, 204, 113), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolyline(QPolygonF(pts))
+
+        # Borde del área del gráfico
+        p.setPen(QPen(QColor(70, 70, 80), 1))
+        p.drawRect(r)
+
+        # Líneas de umbral y pestañas arrastrables en el borde derecho
+        self._draw_threshold(p, r, y_yel, self.yellow_db, QColor(255, 195, 0), self._dragging == "yellow")
+        self._draw_threshold(p, r, y_red, self.red_db, QColor(235, 45, 45), self._dragging == "red")
+
+    def _draw_threshold(self, p: QPainter, r: QRectF, y: float, db: float, color: QColor, active: bool):
+        pen = QPen(color, 2 if active else 1.5, Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+
+        # Pestaña (handle) en el borde derecho
+        tag_w, tag_h = 54, 20
+        tag_rect = QRectF(r.right() + 5, y - tag_h / 2, tag_w, tag_h)
+
+        p.setPen(QPen(Qt.GlobalColor.white if active else color, 1.5))
+        p.setBrush(QBrush(color))
+        p.drawRoundedRect(tag_rect, 4, 4)
+
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        p.setPen(QColor(15, 15, 18))
+        p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, f"{int(db)} dB")
 
 def main():
     app = QApplication(sys.argv)
