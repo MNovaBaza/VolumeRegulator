@@ -19,9 +19,28 @@ Utilidad ligera en Python para monitorear el nivel del micrófono en tiempo real
 - **Sistema operativo:** Windows (usa `winsound` y `LockWorkStation` de la API de Windows).
 - **Python:** 3.10 o superior.
 
-## Instalación y uso
-
 1. Clona el repositorio y entra a la carpeta:
    ```bash
-   git clone <url-de-tu-repo>
+   git clone https://github.com/MNovaBaza/VolumeRegulator
    cd VolumeRegulator
+   ```
+
+2. (Opcional) Crea y activa un entorno virtual:
+   ```bash
+   python -m venv .venv
+   .venv\Scripts\activate
+   ```
+
+3. Instala las dependencias:
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. Ejecuta el programa:
+   ```bash
+   python main.py
+   ```
+
+## Notas
+
+- **Juegos en pantalla completa:** El overlay visual funciona sobre juegos en modo **Ventana sin bordes (*Borderless Windowed*)**. En modo *Exclusive Fullscreen*, Windows no dibuja ventanas externas encima; en ese caso, la alerta sonora sigue funcionando normalmente.
